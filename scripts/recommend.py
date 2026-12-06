@@ -11,15 +11,15 @@ import sys
 
 import anthropic
 
-SYSTEM = """You review a Microsoft Edge managed-policy file for a personal Linux desktop image \
-(Fedora Atomic, built with BlueBuild). The file is JSON with // comments; the owner's comments \
-show their intent (privacy, removing Microsoft upsell/bloat, sane defaults).
+SYSTEM = """You review Microsoft Edge managed policies for a personal Linux desktop image \
+(Fedora Atomic, built with BlueBuild). The owner keeps the policies they care about in managed.jsonc \
+(JSON with // comments); their comments show their intent (privacy, removing Microsoft upsell and \
+bloat, sane defaults). A generated stock file lists every other policy, commented out.
 
 An automated sync just ran against Microsoft's latest policy templates. You get:
-- the policy file after the sync (deprecated/obsolete policies already removed; a generated block \
-at the end lists every unset Linux policy, commented out, with Microsoft's *example* values);
+- managed.jsonc after the sync (deprecated/obsolete policies already removed);
 - the policies that were removed as deprecated/obsolete, with Microsoft's notes;
-- the policies that are new since the last sync.
+- the policies that are new in Microsoft's list since the last sync.
 
 Write a short Markdown review for the pull request, with these sections (omit any that are empty):
 ### Replacements for removed policies
@@ -27,8 +27,7 @@ For each removed policy that was set, say whether anything replaces it and give 
 ### New policies worth setting
 Only new policies that fit the owner's evident intent, with the JSON line and one sentence why.
 ### Other suggestions
-At most five high-value changes to policies already set or listed (e.g. a privacy setting the owner \
-would clearly want). Skip anything speculative.
+At most five high-value changes to policies already in managed.jsonc. Skip anything speculative.
 
 Rules: use only policy names that appear in the input; values must match the policy's data type; \
 keep each bullet to one or two lines; don't restate the input; no preamble."""
@@ -38,7 +37,7 @@ def main() -> None:
     if len(sys.argv) != 2:
         sys.exit("usage: recommend.py CONTEXT.json")
     ctx = json.load(open(sys.argv[1], encoding="utf-8"))
-    if not ctx["removed_deprecated"] and not ctx["new_policies"] and not ctx["first_run"]:
+    if not ctx["removed_deprecated"] and not ctx["new_policies"]:
         return  # nothing changed that needs advice
 
     client = anthropic.Anthropic()
