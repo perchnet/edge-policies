@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Keep the Microsoft Edge managed-policy file in sync with Microsoft's policy templates.
+"""Maintain Microsoft Edge managed policies as three files.
 
-What it does:
-  * downloads the latest MicrosoftEdgePolicyTemplates bundle (or reads an unpacked one);
-  * parses the policy list: name, category, title, deprecated/obsolete status, macOS example
-    value (Linux uses the same JSON policy values as macOS);
-  * edits the policy file *as text*, so your comments, ordering and formatting stay put:
-      - removes deprecated/obsolete policies, whether set or commented out;
-      - rewrites one generated block holding every policy you haven't mentioned anywhere,
-        commented out and grouped by category;
-  * writes a Markdown report (the PR body) and a JSON context file for the optional
-    recommendations step.
+  policies/managed.jsonc  the policies you set (and comment out) by hand
+  policies/stock.jsonc    every policy that applies on Linux, all commented out, grouped by
+                          category; regenerated from Microsoft's templates
+  policies.json (built)   stock.jsonc with managed.jsonc applied: your set policies are
+                          uncommented with your values; this is the file the image ships
 
-Standard library only. Needs `7z` (or `cabextract`) to unpack the .cab download.
+Subcommands:
+  sync   download Microsoft's latest templates, regenerate stock.jsonc, remove deprecated and
+         obsolete policies from managed.jsonc, write a Markdown report (the PR body)
+  merge  build policies.json from stock.jsonc + managed.jsonc
+
+Files are edited as text, so comments, ordering and formatting stay put. Edge reads them as
+JSON with // comments and trailing commas allowed.
+
+Standard library only. `sync` needs `7z` (or `cabextract`) to unpack Microsoft's .cab.
 """
 from __future__ import annotations
 
@@ -33,8 +36,7 @@ from dataclasses import dataclass, field
 
 PRODUCTS_API = "https://edgeupdates.microsoft.com/api/products?view=enterprise"
 DOCS_URL = "https://learn.microsoft.com/en-us/deployedge/microsoft-edge-browser-policies/{}"
-BEGIN_MARK = "// BEGIN edge-policies-sync"
-END_MARK = "// END edge-policies-sync"
+REPO = "github.com/perchnet/edge-policies"
 PR_BODY_LIMIT = 60000  # GitHub caps PR bodies at 65536 characters
 
 
@@ -153,9 +155,7 @@ def parse_templates(tpl_dir: str) -> tuple[str, dict[str, Policy]]:
             status = "obsolete"
         elif "DEPRECATED: This policy" in sec:
             status = "deprecated"
-        desc_html = grab(r"<h5>Description</h5>(.*?)<h5>", "")
-        description = html_to_text(desc_html)
-        summary = description.split("\n\n")[0].strip()
+        description = html_to_text(grab(r"<h5>Description</h5>(.*?)<h5>", ""))
         p = Policy(
             name=name,
             category=category,
@@ -163,7 +163,7 @@ def parse_templates(tpl_dir: str) -> tuple[str, dict[str, Policy]]:
             status=status,
             platforms=html_to_text(grab(r"<h5>Supported versions:</h5>\s*<ul>(.*?)</ul>")),
             data_type=html_to_text(grab(r"<h5>Data Type:</h5>\s*<ul>(.*?)</ul>")),
-            summary=summary,
+            summary=description.split("\n\n")[0].strip(),
             description=description,
         )
         raw = grab(r"<h5>Mac information and settings</h5>.*?Example value:</li>\s*<pre>(.*?)</pre>", None)
@@ -188,6 +188,9 @@ class Tok:
     start: int
     end: int
     depth: int = 0  # nesting depth *before* this token
+
+
+LITERAL = re.compile(r"[^\s,:{}\[\]/\"]+")
 
 
 def tokenize(src: str) -> list[Tok]:
@@ -228,7 +231,7 @@ def tokenize(src: str) -> list[Tok]:
             toks.append(Tok("punct", c, i, i + 1, depth))
             i += 1
         else:
-            m = re.compile(r"[^\s,:{}\[\]/\"]+").match(src, i)
+            m = LITERAL.match(src, i)
             if not m:
                 raise ValueError(f"unexpected character {c!r} at offset {i}")
             toks.append(Tok("lit", m.group(), i, m.end(), depth))
@@ -258,6 +261,7 @@ class Entry:
     end: int  # offset just past the entry (comma included)
     commented: bool
     value_text: str = ""
+    value_end: int = 0
 
 
 @dataclass
@@ -265,7 +269,6 @@ class Scan:
     src: str
     active: list[Entry] = field(default_factory=list)
     commented: list[Entry] = field(default_factory=list)
-    block: tuple[int, int] | None = None  # (start, end) offsets of the generated block lines
     root_close: int = -1
 
 
@@ -273,8 +276,10 @@ COMMENTED_KEY = re.compile(r'^//\s*"([A-Za-z0-9_]+)"\s*:(.*)$')
 
 
 def bracket_balance(text: str) -> int:
-    bal, in_str, esc = 0, False, False
-    for ch in text:
+    """Net [ and { count, ignoring strings and anything after a // comment."""
+    bal, in_str, esc, i = 0, False, False, 0
+    while i < len(text):
+        ch = text[i]
         if in_str:
             if esc:
                 esc = False
@@ -284,10 +289,13 @@ def bracket_balance(text: str) -> int:
                 in_str = False
         elif ch == '"':
             in_str = True
+        elif text.startswith("//", i):
+            break
         elif ch in "[{":
             bal += 1
         elif ch in "]}":
             bal -= 1
+        i += 1
     return bal
 
 
@@ -299,34 +307,27 @@ def scan(src: str) -> Scan:
         raise ValueError("policy file must be a single JSON object")
     s.root_close = sig[-1].start
 
-    # Active top-level entries.
+    # Set (uncommented) top-level entries.
     i = 1
     while i < len(sig) - 1:
         t = sig[i]
         if t.depth == 1 and t.kind == "str" and i + 1 < len(sig) and sig[i + 1].text == ":":
-            key = json.loads(t.text)
             j = i + 2
             while j < len(sig) - 1 and not (sig[j].depth == 1 and sig[j].text == ","):
                 j += 1
             value_end = sig[j - 1].end
             end = sig[j].end if sig[j].text == "," else value_end
-            s.active.append(Entry(key, t.start, end, False, src[sig[i + 2].start:value_end]))
+            s.active.append(Entry(json.loads(t.text), t.start, end, False, src[sig[i + 2].start:value_end], value_end))
             i = j + 1
         else:
             i += 1
 
-    # Commented-out entries and block markers (top-level line comments only).
+    # Commented-out entries (top-level line comments only, so array items don't count).
     lcomments = [t for t in toks if t.kind == "lcomment" and t.depth == 1]
-    begin = end = None
     k = 0
     while k < len(lcomments):
         t = lcomments[k]
-        text = t.text.strip()
-        if text.startswith(BEGIN_MARK):
-            begin = t
-        elif text.startswith(END_MARK):
-            end = t
-        m = COMMENTED_KEY.match(text)
+        m = COMMENTED_KEY.match(t.text.strip())
         if m:
             last = t
             bal = bracket_balance(m.group(2))
@@ -340,10 +341,6 @@ def scan(src: str) -> Scan:
                 bal += bracket_balance(nxt.text[2:])
             s.commented.append(Entry(m.group(1), t.start, last.end, True))
         k += 1
-    if (begin is None) != (end is None) or (begin and end and end.start < begin.start):
-        raise ValueError("generated block markers are unbalanced; fix them by hand")
-    if begin is not None:
-        s.block = (line_start(src, begin.start), line_end(src, end.end))
     return s
 
 
@@ -369,11 +366,26 @@ def whole_lines(src: str, e: Entry) -> tuple[int, int] | None:
     return a, b
 
 
-def in_block(s: Scan, e: Entry) -> bool:
-    return s.block is not None and s.block[0] <= e.start < s.block[1]
+def entry_lines(src: str, e: Entry) -> str:
+    """An entry's full lines (with its trailing comment), guaranteed to end with a comma."""
+    span = whole_lines(src, e)
+    a, b = span if span else (e.start, e.end)
+    text = src[a:b]
+    if not e.commented and src[e.value_end:e.end].strip() != ",":  # last entry: no comma
+        cut = e.value_end - a
+        text = text[:cut] + "," + text[cut:]
+    return text if text.endswith("\n") else text + "\n"
 
 
-# --------------------------------------------------------------------------- rendering
+def detect_indent(s: Scan) -> str:
+    for e in s.active + s.commented:
+        ws = s.src[line_start(s.src, e.start):e.start]
+        if ws and not ws.strip():
+            return ws
+    return "  "
+
+
+# --------------------------------------------------------------------------- stock file
 
 
 def placeholder(p: Policy):
@@ -389,16 +401,20 @@ def placeholder(p: Policy):
     return ""
 
 
-def render_block(policies: list[Policy], indent: str, version: str) -> str:
+def render_stock(policies: dict[str, Policy], version: str, indent: str = "  ") -> str:
+    stock = sorted(
+        (p for p in policies.values() if p.status == "active" and p.on_linux),
+        key=lambda p: (p.category.lower(), p.name.lower()),
+    )
     lines = [
-        f"{indent}{BEGIN_MARK} (Microsoft Edge {version}) -- regenerated by github.com/perchnet/edge-policies",
-        f"{indent}// Every policy that applies on Linux and isn't mentioned above, commented out and grouped",
-        f"{indent}// by Microsoft's category. Values are Microsoft's *examples*, not the defaults: read the",
-        f"{indent}// docs at {DOCS_URL.format('<policyname in lowercase>')} first.",
-        f"{indent}// To use one, move it above this block: anything edited inside the block is overwritten.",
+        "{",
+        f"{indent}// Microsoft Edge {version}: every policy that applies on Linux, all commented out.",
+        f"{indent}// GENERATED by {REPO} (sync workflow): don't edit; set policies in managed.jsonc.",
+        f"{indent}// Values are Microsoft's *examples*, not the defaults. Docs for each policy:",
+        f"{indent}// {DOCS_URL.format('<policyname in lowercase>')}",
     ]
     category = None
-    for p in policies:
+    for p in stock:
         if p.category != category:
             category = p.category
             lines += ["", f"{indent}// ---- {category} ----"]
@@ -413,108 +429,115 @@ def render_block(policies: list[Policy], indent: str, version: str) -> str:
             pretty[0] = f'"{p.name}": {pretty[0]}'
             pretty[-1] += ","
             lines += [f"{indent}// {line}" for line in pretty]
-    lines.append(f"{indent}{END_MARK}")
+    lines.append("}")
     return "\n".join(lines) + "\n"
 
 
-def detect_indent(s: Scan) -> str:
-    for e in s.active:
-        ws = s.src[line_start(s.src, e.start):e.start]
-        if ws and not ws.strip():
-            return ws
-    return "  "
+def stock_version(src: str) -> str | None:
+    m = re.search(r"// Microsoft Edge (\S+): every policy", src)
+    return m.group(1) if m else None
 
 
-# --------------------------------------------------------------------------- main logic
+# --------------------------------------------------------------------------- merge
+
+
+def merge(stock_src: str, managed_src: str) -> str:
+    """Apply managed.jsonc to stock.jsonc: your entries replace the stock ones, in place."""
+    st, mg = scan(stock_src), scan(managed_src)
+    ours: dict[str, str] = {}
+    for e in mg.commented:  # commented-out entries first, so a set entry for the same key wins
+        ours[e.key] = entry_lines(managed_src, e)
+    for e in mg.active:
+        ours[e.key] = entry_lines(managed_src, e)
+
+    edits, placed = [], set()
+    for e in st.commented:
+        if e.key in ours and e.key not in placed:
+            span = whole_lines(stock_src, e)
+            if span is None:
+                raise SystemExit(f"stock.jsonc entry for {e.key} shares a line with other text")
+            edits.append((span[0], span[1], ours[e.key]))
+            placed.add(e.key)
+
+    indent = detect_indent(st)
+    extra = [e.key for e in mg.active if e.key not in placed]  # commented extras don't matter here
+    if extra:
+        block = f"\n{indent}// ---- Set in managed.jsonc but not in Microsoft's Linux list (deprecated, Windows-only or unknown) ----\n"
+        block += "".join(ours[k] for k in extra)
+        at = line_start(stock_src, st.root_close)
+        edits.append((at, at, block))
+
+    # Swap stock.jsonc's header comment (the comment lines right after "{") for our own.
+    head_start = line_end(stock_src, stock_src.index("{"))
+    head_end = head_start
+    while stock_src.startswith(indent + "//", head_end) and not COMMENTED_KEY.match(
+            stock_src[head_end:line_end(stock_src, head_end)].strip()):
+        head_end = line_end(stock_src, head_end)
+    version = stock_version(stock_src) or "unknown"
+    header = (f"{indent}// GENERATED by {REPO}: Microsoft Edge {version} policy list (stock.jsonc)\n"
+              f"{indent}// with policies/managed.jsonc applied. Don't edit this file; change managed.jsonc.\n")
+    edits.append((head_start, head_end, header))
+
+    out = stock_src
+    for a, b, text in sorted(edits, key=lambda x: x[0], reverse=True):
+        out = out[:a] + text + out[b:]
+
+    if lenient_load(out) != lenient_load(managed_src):
+        raise SystemExit("Merge check failed: the built file doesn't set exactly what managed.jsonc sets")
+    return out
+
+
+# --------------------------------------------------------------------------- sync
 
 
 @dataclass
-class Result:
-    new_src: str
+class SyncResult:
+    managed_src: str
+    stock_src: str
+    version: str
     removed: list[tuple[Entry, Policy]]
     unremovable: list[tuple[Entry, Policy]]
     unknown: list[str]
     windows_only: list[Policy]
-    moved_out_of_block: list[str]
     added: list[Policy]
-    dropped_from_block: list[str]
-    block_count: int
+    dropped: list[str]
+    stock_count: int
     first_run: bool
 
 
-def sync(src: str, policies: dict[str, Policy], version: str) -> Result:
-    s = scan(src)
-    indent = detect_indent(s)
-    old_block_keys = {e.key for e in s.commented if in_block(s, e)}
+def sync(managed_src: str, old_stock_src: str | None, policies: dict[str, Policy], version: str) -> SyncResult:
+    s = scan(managed_src)
 
-    user_active = [e for e in s.active if not in_block(s, e)]
-    uncommented_in_block = [e for e in s.active if in_block(s, e)]
-    user_commented = [e for e in s.commented if not in_block(s, e)]
-
-    # 1. Deprecated/obsolete policies to delete (outside the block; the block is rebuilt anyway).
     removed, unremovable, cuts = [], [], []
-    for e in user_active + user_commented + uncommented_in_block:
+    for e in s.active + s.commented:
         p = policies.get(e.key)
         if p and p.status != "active":
-            span = whole_lines(src, e)
+            span = whole_lines(managed_src, e)
             if span:
                 cuts.append(span)
                 removed.append((e, p))
             else:
                 unremovable.append((e, p))
+    out = managed_src
+    for a, b in sorted(set(cuts), reverse=True):
+        out = out[:a] + out[b:]
 
-    # 2. Entries someone uncommented *inside* the block: keep them by moving them above it.
-    keep_in_block = [e for e in uncommented_in_block if not (policies.get(e.key) and policies[e.key].status != "active")]
-    moved_text = ""
-    for e in keep_in_block:
-        tail = src[e.end:line_end(src, e.end)].strip()  # keep a trailing "// title" comment
-        moved_text += f"{indent}{src[e.start:e.end].strip()}{' ' + tail if tail.startswith('//') else ''}\n"
-
-    mentioned = {e.key for e in user_active + user_commented + keep_in_block}
-    unknown = sorted(k for k in {e.key for e in user_active} if k not in policies)
-    windows_only = sorted(
-        (policies[k] for k in {e.key for e in user_active} if k in policies and not policies[k].on_linux and policies[k].status == "active"),
-        key=lambda p: p.name,
-    )
-
-    block_policies = sorted(
-        (p for p in policies.values() if p.status == "active" and p.on_linux and p.name not in mentioned),
-        key=lambda p: (p.category.lower(), p.name.lower()),
-    )
-    block = render_block(block_policies, indent, version)
-
-    # 3. Apply edits back to front so offsets stay valid.
-    edits = [(a, b, "") for a, b in cuts if not (s.block and s.block[0] <= a < s.block[1])]
-    if s.block:
-        edits.append((s.block[0], s.block[1], moved_text + block))
-    else:
-        at = line_start(src, s.root_close)
-        if src[at:s.root_close].strip():  # "}" shares a line with content: start a new line
-            at = s.root_close
-            block = "\n" + block
-        elif not src[:at].endswith("\n\n"):
-            block = "\n" + block  # blank line between your policies and the block
-        edits.append((at, at, block))
-    out = src
-    for a, b, text in sorted(edits, key=lambda x: x[0], reverse=True):
-        out = out[:a] + text + out[b:]
-
-    # 4. Safety net: the set policies must be unchanged apart from the removals.
-    before = lenient_load(src)
-    after = lenient_load(out)
+    before, after = lenient_load(managed_src), lenient_load(out)
     removed_keys = {e.key for e, _ in removed}
-    expected = {k: v for k, v in before.items() if k not in removed_keys}
-    if after != expected:
-        diff = sorted(set(after) ^ set(expected) | {k for k in after if k in expected and after[k] != expected[k]})
-        raise SystemExit(f"Refusing to write: set policies would change unexpectedly: {diff}")
+    if after != {k: v for k, v in before.items() if k not in removed_keys}:
+        raise SystemExit("Refusing to write: set policies would change beyond the deprecated removals")
 
-    added = [p for p in block_policies if p.name not in old_block_keys] if s.block else []
-    dropped = sorted(old_block_keys - {p.name for p in block_policies} - mentioned) if s.block else []
-    return Result(out, removed, unremovable, unknown, windows_only, [e.key for e in keep_in_block],
-                  added, dropped, len(block_policies), s.block is None)
+    set_keys = {e.key for e in s.active}
+    unknown = sorted(k for k in set_keys if k not in policies)
+    windows_only = sorted((policies[k] for k in set_keys if k in policies and not policies[k].on_linux
+                           and policies[k].status == "active"), key=lambda p: p.name)
 
-
-# --------------------------------------------------------------------------- report
+    stock_src = render_stock(policies, version, detect_indent(s))
+    new_keys = {e.key for e in scan(stock_src).commented}
+    old_keys = {e.key for e in scan(old_stock_src).commented} if old_stock_src else set()
+    added = sorted((policies[k] for k in new_keys - old_keys), key=lambda p: (p.category.lower(), p.name.lower())) if old_stock_src else []
+    return SyncResult(out, stock_src, version, removed, unremovable, unknown, windows_only, added,
+                      sorted(old_keys - new_keys), len(new_keys), old_stock_src is None)
 
 
 def md_escape(text: str) -> str:
@@ -526,37 +549,34 @@ def short(text: str, n: int = 220) -> str:
     return text if len(text) <= n else text[: n - 1].rstrip() + "…"
 
 
-def build_report(r: Result, version: str, policy_path: str) -> str:
-    out = [f"Syncs `{policy_path}` with the **Microsoft Edge {version}** policy templates.", ""]
-    set_removed = [(e, p) for e, p in r.removed if not e.commented]
+def build_report(r: SyncResult, old_version: str | None) -> str:
+    since = f" (was {old_version})" if old_version and old_version != r.version else ""
+    out = [f"Syncs the Edge policies with the **Microsoft Edge {r.version}** policy templates{since}.", ""]
     if r.removed or r.unremovable:
-        out += ["> [!WARNING]", "> **Deprecated or obsolete policies found.**"]
-        if set_removed:
-            out.append("> Some of these were **set** (not commented out): removing them changes how Edge behaves "
-                       "until you set the replacement. Check each one before merging.")
-        out.append("")
-        out += ["| Policy | Status | In your file | Note from Microsoft |", "|---|---|---|---|"]
+        out += ["> [!WARNING]", "> **Deprecated or obsolete policies removed from `policies/managed.jsonc`.**"]
+        if any(not e.commented for e, _ in r.removed):
+            out.append("> Some were **set**: removing them changes how Edge behaves until you set the "
+                       "replacement. Check each one before merging.")
+        out += ["", "| Policy | Status | In managed.jsonc | Note from Microsoft |", "|---|---|---|---|"]
         for e, p in r.removed:
             where = "commented out" if e.commented else f"**set** to `{md_escape(short(e.value_text, 60))}`"
             out.append(f"| [`{p.name}`]({p.url}) | {p.status} | {where} — removed | {md_escape(short(p.summary))} |")
         for e, p in r.unremovable:
-            out.append(f"| [`{p.name}`]({p.url}) | {p.status} | shares a line with other text — **not removed, fix by hand** | {md_escape(short(p.summary))} |")
+            out.append(f"| [`{p.name}`]({p.url}) | {p.status} | shares a line with other text — "
+                       f"**not removed, fix by hand** | {md_escape(short(p.summary))} |")
         out.append("")
     if r.unknown:
-        out += ["> [!CAUTION]", "> These set policies aren't in Microsoft's list (typo, or removed entirely). They were left alone:", ""]
-        out += [f"- `{k}`" for k in r.unknown] + [""]
+        out += ["> [!CAUTION]", "> These set policies aren't in Microsoft's list (typo, or removed entirely). "
+                "They were left alone:", ""] + [f"- `{k}`" for k in r.unknown] + [""]
     if r.windows_only:
-        out += ["> [!NOTE]", "> These set policies are documented for Windows only, so they probably do nothing on Linux:", ""]
-        out += [f"- [`{p.name}`]({p.url}): {p.title}" for p in r.windows_only] + [""]
-    if r.moved_out_of_block:
-        out += ["These policies were uncommented inside the generated block and have been moved just above it: "
-                + ", ".join(f"`{k}`" for k in r.moved_out_of_block), ""]
+        out += ["> [!NOTE]", "> These set policies are documented for Windows only, so they probably do "
+                "nothing on Linux:", ""] + [f"- [`{p.name}`]({p.url}): {p.title}" for p in r.windows_only] + [""]
 
-    out.append("### Commented-out policy list")
+    out.append("### `policies/stock.jsonc`")
     if r.first_run:
-        out.append(f"Added a generated block listing **{r.block_count}** unset Linux policies, commented out and grouped by category.")
+        out.append(f"Generated with **{r.stock_count}** Linux policies.")
     else:
-        out.append(f"The generated block now lists {r.block_count} unset policies.")
+        out.append(f"Lists {r.stock_count} Linux policies.")
         if r.added:
             out += ["", f"**New since the last sync ({len(r.added)}):**", ""]
             cat = None
@@ -565,61 +585,94 @@ def build_report(r: Result, version: str, policy_path: str) -> str:
                     cat = p.category
                     out.append(f"- **{cat}**")
                 out.append(f"  - [`{p.name}`]({p.url}): {md_escape(p.title)}")
-        if r.dropped_from_block:
-            out += ["", "No longer listed (deprecated, or no longer on Linux): " + ", ".join(f"`{k}`" for k in r.dropped_from_block)]
+        if r.dropped:
+            out += ["", "No longer listed (deprecated, removed, or no longer on Linux): "
+                    + ", ".join(f"`{k}`" for k in r.dropped)]
     out.append("")
-    return "\n".join(out)
+    report = "\n".join(out)
+    return report if len(report) <= PR_BODY_LIMIT else report[:PR_BODY_LIMIT] + "\n\n…(truncated)\n"
 
 
-def build_context(r: Result, policies: dict[str, Policy], version: str, src_after: str) -> dict:
-    def info(p: Policy, desc_len=1200):
+def build_context(r: SyncResult) -> dict:
+    def info(p: Policy):
         return {"name": p.name, "category": p.category, "title": p.title, "status": p.status,
-                "data_type": p.data_type, "description": short(p.description, desc_len),
+                "data_type": p.data_type, "description": short(p.description, 1200),
                 "example": p.example if p.has_example else None}
 
-    set_now = lenient_load(src_after)
     return {
-        "edge_version": version,
-        "policy_file": src_after,
-        "set_policies": {k: {"value": v, "title": policies[k].title if k in policies else None} for k, v in set_now.items()},
-        "removed_deprecated": [dict(info(p), was_set=not e.commented, old_value=e.value_text or None) for e, p in r.removed],
+        "edge_version": r.version,
+        "managed_file": r.managed_src,
+        "removed_deprecated": [dict(info(p), was_set=not e.commented, old_value=e.value_text or None)
+                               for e, p in r.removed],
         "new_policies": [info(p) for p in r.added],
         "first_run": r.first_run,
     }
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--policies", required=True, help="path to the managed policies JSON file")
-    ap.add_argument("--templates", help="unpacked templates directory (default: download the latest)")
-    ap.add_argument("--report", help="write the Markdown PR body here")
-    ap.add_argument("--context", help="write JSON context for the recommendations step here")
-    ap.add_argument("--dry-run", action="store_true", help="don't modify the policy file")
-    args = ap.parse_args()
+# --------------------------------------------------------------------------- CLI
 
+
+def read(path: str) -> str | None:
+    return open(path, encoding="utf-8").read() if os.path.exists(path) else None
+
+
+def write(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def cmd_sync(args) -> None:
     with tempfile.TemporaryDirectory() as tmp:
-        tpl = args.templates or fetch_templates(tmp)
-        version, policies = parse_templates(tpl)
+        version, policies = parse_templates(args.templates or fetch_templates(tmp))
     print(f"Parsed {len(policies)} policies from Microsoft Edge {version}", file=sys.stderr)
 
-    src = open(args.policies, encoding="utf-8").read()
-    r = sync(src, policies, version)
-    if not args.dry_run and r.new_src != src:
-        with open(args.policies, "w", encoding="utf-8") as f:
-            f.write(r.new_src)
-    report = build_report(r, version, args.policies)
-    if len(report) > PR_BODY_LIMIT:
-        report = report[:PR_BODY_LIMIT] + "\n\n…(truncated)\n"
+    managed_src = read(args.managed)
+    if managed_src is None:
+        sys.exit(f"{args.managed} not found")
+    old_stock = read(args.stock)
+    r = sync(managed_src, old_stock, policies, version)
+    merge(r.stock_src, r.managed_src)  # make sure the result still builds
+
+    changed = r.managed_src != managed_src or r.stock_src != old_stock
+    write(args.managed, r.managed_src)
+    write(args.stock, r.stock_src)
     if args.report:
-        open(args.report, "w", encoding="utf-8").write(report)
+        write(args.report, build_report(r, stock_version(old_stock or "")))
     if args.context:
-        json.dump(build_context(r, policies, version, r.new_src), open(args.context, "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+        write(args.context, json.dumps(build_context(r), indent=1, ensure_ascii=False))
     gh_out = os.environ.get("GITHUB_OUTPUT")
     if gh_out:
         with open(gh_out, "a") as f:
-            f.write(f"edge_version={version}\nchanged={'true' if r.new_src != src else 'false'}\n"
+            f.write(f"edge_version={version}\nchanged={'true' if changed else 'false'}\n"
                     f"removed={len(r.removed)}\nadded={len(r.added)}\n")
-    print(f"removed {len(r.removed)}, block lists {r.block_count}, new {len(r.added)}", file=sys.stderr)
+    print(f"removed {len(r.removed)}, stock lists {r.stock_count}, new {len(r.added)}", file=sys.stderr)
+
+
+def cmd_merge(args) -> None:
+    stock, managed = read(args.stock), read(args.managed)
+    if stock is None or managed is None:
+        sys.exit("stock and managed files are both required")
+    out = merge(stock, managed)
+    write(args.out, out)
+    print(f"Wrote {args.out}: {len(lenient_load(out))} policies set", file=sys.stderr)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--managed", default="policies/managed.jsonc", help="your policies (default: %(default)s)")
+    ap.add_argument("--stock", default="policies/stock.jsonc", help="generated stock list (default: %(default)s)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("sync", help="update stock.jsonc and drop deprecated policies from managed.jsonc")
+    s.add_argument("--templates", help="unpacked templates directory (default: download the latest)")
+    s.add_argument("--report", help="write the Markdown PR body here")
+    s.add_argument("--context", help="write JSON context for the recommendations step here")
+    s.set_defaults(func=cmd_sync)
+    m = sub.add_parser("merge", help="build the shipped policies.json")
+    m.add_argument("--out", required=True, help="where to write the merged policies.json")
+    m.set_defaults(func=cmd_merge)
+    args = ap.parse_args()
+    args.func(args)
 
 
 if __name__ == "__main__":

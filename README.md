@@ -10,25 +10,30 @@ Microsoft Edge managed policies for Linux, shipped as a `FROM scratch` OCI image
   dest: /etc/opt/edge/policies/
 ```
 
-The policy file is [`rootfs/etc/opt/edge/policies/managed/policies.json`](rootfs/etc/opt/edge/policies/managed/policies.json).
-Edge reads it as JSON with `//` comments and trailing commas allowed.
+## Files
+
+| File | What it is |
+|---|---|
+| [`policies/managed.jsonc`](policies/managed.jsonc) | **The policies we set**, edited by hand. Comments welcome. |
+| [`policies/stock.jsonc`](policies/stock.jsonc) | Every policy that applies on Linux, all commented out, grouped by Microsoft's category, with Microsoft's example values. Generated: don't edit. |
+| `/etc/opt/edge/policies/managed/policies.json` (in the image) | `stock.jsonc` with `managed.jsonc` merged in: each policy we set is uncommented in place with our value. Built by CI, not committed. |
+
+All three are JSON with `//` comments and trailing commas, which Edge accepts.
 
 ## Workflows
 
-- **Build and push image** (`build.yml`): on every change to `rootfs/` or the `Containerfile`,
-  checks the file parses, then pushes `ghcr.io/perchnet/edge-policies:latest` and `:sha-<commit>`.
+- **Build and push image** (`build.yml`): merges the two files and builds the image. On pull
+  requests it only builds; on `main` it pushes `ghcr.io/perchnet/edge-policies:latest` and
+  `:sha-<commit>`. The run summary shows the policies that ended up set.
 - **Sync with Microsoft templates** (`sync.yml`): weekly. Downloads Microsoft's latest policy
-  templates and opens a PR that
-  - removes deprecated and obsolete policies (set or commented out), with a warning table;
-  - keeps a generated block at the end of the file listing every unset Linux policy, commented
-    out and grouped by category. To use one, move it above the block.
-  - flags set policies Microsoft doesn't know, and ones that are Windows-only;
-  - optionally adds AI recommendations, if the repository has an `ANTHROPIC_API_KEY` secret.
+  templates, regenerates `stock.jsonc`, removes deprecated and obsolete policies from
+  `managed.jsonc`, and opens a PR with a warning table, any new policies, and set policies that
+  are unknown or Windows-only. With an `ANTHROPIC_API_KEY` secret it also adds AI recommendations.
 
-Merging the PR triggers a new image build.
-
-Run the sync locally (needs `7z` or `cabextract`):
+## Locally
 
 ```bash
-python3 scripts/sync_edge_policies.py --policies rootfs/etc/opt/edge/policies/managed/policies.json --report /tmp/report.md
+python3 scripts/edge_policies.py merge --out build/etc/opt/edge/policies/managed/policies.json
+podman build -t edge-policies .
+python3 scripts/edge_policies.py sync --report /tmp/report.md   # needs 7z or cabextract
 ```
