@@ -1,0 +1,64 @@
+name: Sync with Microsoft templates
+
+on:
+  schedule:
+    - cron: "17 7 * * 1" # Mondays 07:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: edge-policies
+  cancel-in-progress: false
+
+env:
+  POLICY_FILE: rootfs/etc/opt/edge/policies/managed/policies.json
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      # Optional: add this repository secret to get AI recommendations in the PR body.
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Make sure 7z is available
+        run: command -v 7z || (sudo apt-get update && sudo apt-get install -y p7zip-full)
+
+      - name: Sync policy file with Microsoft's templates
+        id: sync
+        run: |
+          python3 scripts/sync_edge_policies.py \
+            --policies "$POLICY_FILE" \
+            --report "$RUNNER_TEMP/pr-body.md" \
+            --context "$RUNNER_TEMP/context.json"
+
+      - name: Recommendations from Claude (optional)
+        if: steps.sync.outputs.changed == 'true' && env.ANTHROPIC_API_KEY != ''
+        run: |
+          pip install --quiet anthropic
+          python3 scripts/recommend.py "$RUNNER_TEMP/context.json" > "$RUNNER_TEMP/recs.md"
+          if [ -s "$RUNNER_TEMP/recs.md" ]; then
+            printf '\n' >> "$RUNNER_TEMP/pr-body.md"
+            cat "$RUNNER_TEMP/recs.md" >> "$RUNNER_TEMP/pr-body.md"
+          fi
+
+      - name: Open or update the pull request
+        if: steps.sync.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v8
+        with:
+          branch: automation/edge-policies
+          delete-branch: true
+          add-paths: ${{ env.POLICY_FILE }}
+          commit-message: "Sync Edge policies with Microsoft Edge ${{ steps.sync.outputs.edge_version }} templates"
+          title: >-
+            Sync Edge policies (Edge ${{ steps.sync.outputs.edge_version }}${{
+            steps.sync.outputs.removed != '0' && format(', {0} deprecated removed', steps.sync.outputs.removed) || '' }})
+          body-path: ${{ runner.temp }}/pr-body.md
