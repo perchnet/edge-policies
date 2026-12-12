@@ -34,7 +34,7 @@ jobs:
 
     steps:
       - name: Checkout this repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Merge managed.jsonc into stock.jsonc
         run: |
