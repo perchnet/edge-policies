@@ -21,7 +21,7 @@ jobs:
       # Optional: add this repository secret to get AI recommendations in the PR body.
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-python@v6
         with:
