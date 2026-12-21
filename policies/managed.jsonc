@@ -25,7 +25,6 @@
   "QuickSearchShowMiniMenu": false,
   "DefaultSearchProviderEnabled": true,
   "DefaultSearchProviderContextMenuAccessAllowed": true, // changes both search with default search engine
-  "AddressBarMicrosoftSearchInBingProviderEnabled": false,
   "DefaultSearchProviderKeyword": "Google",
   "DefaultSearchProviderSearchURL": "https://www.google.com/search?q={searchTerms}&hl=en&gl=gb&num=25",
   "DefaultSearchProviderSuggestURL": "https://google.com/complete/search?output=chrome&q={searchTerms}",
@@ -137,13 +136,11 @@
 
   // Security
   "ResolveNavigationErrorsUseWebService": false,
-  "MAUEnabled": false, // We're baking an up-to-date RPM in
   // "PDFSecureMode": true,
   // "SmartScreenEnabled": false,
   // "TyposquattingChecker": false
   // "AutomaticHttpsDefaultMode": 2,
   // "SmartScreenDnsRequestsEnabled": false,
-  // "NewSmartScreenLibraryEnabled": false,
   // "UpdatePolicyOverride": "manual-only",
   // "EnhanceSecurityModeBypassIntranet": true,
 
@@ -157,52 +154,32 @@
   // "BrowserSignin": 2, // force sign-in
   // "SyncDisabled": true,
   // "AllowSurfGame": false,
-  // "AllowGamesMenu": false,
   // "TranslateEnabled": false,
   // "EnableMediaRouter": false, // Disable Cast
   // "ShowCastIconInToolbar": false, // Disable cast icon in the toolbar
   // "EdgeWorkspacesEnabled": false,
-  "SignInCtaOnNtpEnabled": false,
-  "EdgeCollectionsEnabled": false,
   "EdgeEDropEnabled": false,
-  "EdgeEnhanceImagesEnabled": false,
-  "EdgeFollowEnabled": false,
   "EdgeShoppingAssistantEnabled": false,
-  "MathSolverEnabled": false,
   "SharedLinksEnabled": false,
   "HubsSidebarEnabled": false,
   "InAppSupportEnabled": false,
   "ShowMicrosoftRewards": false,
   "TextPredictionEnabled": false,
   "SpeechRecognitionEnabled": false,
-  "SiteSafetyServicesEnabled": false,
   "FamilySafetySettingsEnabled": false,
   "ConfigureOnlineTextToSpeech": false,
   "MicrosoftEditorSynonymsEnabled": false,
   "MicrosoftEditorProofingEnabled": false,
-  "ShowOfficeShortcutInFavoritesBar": false,
-  "ImmersiveReaderGrammarToolsEnabled": false,
-  "ImmersiveReaderPictureDictionaryEnabled": false,
   "HideFirstRunExperience": true,
-  "PromotionalTabsEnabled": false,
   "ShowRecommendationsEnabled": false,
   "RelaunchNotification": 1, // Notify a user that a browser restart is recommended or required for pending updates
   "MicrosoftEdgeInsiderPromotionEnabled": false,
   "ShowPDFDefaultRecommendationsEnabled": false, // notifications to set Microsoft Edge as default PDF reader
-  "RelatedMatchesCloudServiceEnabled": false, // receives related matches in Find on Page, which provides spellcheck, synonyms, and Q&A results in Microsoft Edge.
 
-  // "CollectionsServicesAndExportsBlockList": [
-  //   "pinterest_suggestions",
-  //   "send_word",
-  //   "send_excel",
-  //   "send_onenote",
-  //   "send_pinterest"
-  // ]
 
   // Privacy
   "TrackingPrevention": 3,
   "UserFeedbackAllowed": false,
-  "UserAgentReduction": 2,
   "BingAdsSuppression": true,
   "AdsTransparencyEnabled": false,
   "AdsSettingForIntrusiveAdsSites": 2,
@@ -243,8 +220,6 @@
   "DefaultSensorsSetting": 2,
   "AskBeforeCloseEnabled": true,
   "PasswordManagerEnabled": false,
-  "AutofillAddressEnabled": false,
-  "AutofillCreditCardEnabled": false,
   // "DefaultJavaScriptJitSetting": 2,
   // "DefaultAutomaticDownloadsSetting": 2,
   "AccessibilityImageLabelsEnabled": true,
